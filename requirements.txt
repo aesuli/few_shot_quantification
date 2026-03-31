@@ -1,0 +1,3 @@
+quapy
+matplotlib
+scipy
