@@ -4,12 +4,21 @@ import json
 import argparse
 import itertools
 import traceback
+from collections import defaultdict
+
 import numpy as np
 import quapy as qp
 import quapy.error as qerr
 
-from quapy.protocol import APP
-from experiment_utils import build_few_shot_model, get_tuning_datasets, sample_few_shot
+from experiment_utils import (
+    build_few_shot_model,
+    dataset_group,
+    evaluation_protocol,
+    few_shot_seed,
+    iter_datasets,
+    optimization_dataset_loaders,
+    sample_few_shot,
+)
 
 
 def parse_int_list(s):
@@ -53,8 +62,8 @@ def fsgpem_grid(mean_shrinkages, var_shrinks, alphas):
     ]
 
 
-def fspl_grid(samplings, n_pseudo_labels, quantifiers):
-    return [
+def fspl_grid(samplings, n_pseudo_labels, quantifiers, thresholds=(), caps=()):
+    grid = [
         {
             "sampling": s,
             "n_pseudo_labels": int(npl),
@@ -62,21 +71,68 @@ def fspl_grid(samplings, n_pseudo_labels, quantifiers):
         }
         for s, npl, q in itertools.product(samplings, n_pseudo_labels, quantifiers)
     ]
+    for cap in [None] + list(caps):
+        for t in thresholds:
+            grid.append(
+                {
+                    "sampling": "CT",
+                    "n_pseudo_labels": 10,
+                    "quantifier": "CC",
+                    "confidence_threshold": t,
+                    "max_pseudo_labels_per_class": cap,
+                }
+            )
+    return grid
 
 
-def build_model(method_name, cfg, seed, n_shots):
+def add_grid_arguments(parser):
+    parser.add_argument("--fsmm-shrinkages", type=str, default="0.0,0.1,0.2")
+    parser.add_argument("--fsgmm-components", type=str, default="2,4,8,16,32,64,128")
+
+    parser.add_argument("--fsgpem-mean-shrinkages", type=str, default="0.0,0.1,0.2")
+    parser.add_argument("--fsgpem-var-shrinks", type=str, default="0.0,0.1,0.2")
+    parser.add_argument("--fsgpem-alphas", type=str, default="1.0,1.2")
+
+    parser.add_argument("--fspl-samplings", type=str, default="MC,CS,RS")
+    parser.add_argument("--fspl-n-pseudo-labels", type=str, default="10,20,50,100")
+    parser.add_argument("--fspl-quantifiers", type=str, default="CC,ACC,PCC,PACC,EMQ")
+    parser.add_argument("--fspl-thresholds", type=str, default="0.5,0.7,0.9")
+    parser.add_argument("--fspl-caps", type=str, default="10")
+
+
+def build_grids(args):
+    """The first configuration of each grid is the default configuration of the method."""
+    return {
+        "FSMM": fsmm_grid(parse_float_list(args.fsmm_shrinkages)),
+        "FSGMM": fsgmm_grid(parse_int_list(args.fsgmm_components)),
+        "FSGPEM": fsgpem_grid(
+            parse_float_list(args.fsgpem_mean_shrinkages),
+            parse_float_list(args.fsgpem_var_shrinks),
+            parse_float_list(args.fsgpem_alphas),
+        ),
+        "FSPL": fspl_grid(
+            [x.strip() for x in args.fspl_samplings.split(",") if x.strip()],
+            parse_int_list(args.fspl_n_pseudo_labels),
+            [x.strip() for x in args.fspl_quantifiers.split(",") if x.strip()],
+            parse_float_list(args.fspl_thresholds),
+            parse_int_list(args.fspl_caps),
+        ),
+    }
+
+
+def build_model(method_name, cfg, seed, train_size):
     if method_name == "FSPL":
         model, _ = build_few_shot_model(
             method_name,
             cfg=cfg,
-            train_size=int(n_shots),
+            train_size=int(train_size),
             random_state=seed,
         )
         return model
     return build_few_shot_model(
         method_name,
         cfg=cfg,
-        train_size=int(n_shots),
+        train_size=int(train_size),
         random_state=seed,
     )
 
@@ -98,20 +154,16 @@ def evaluate_config(
     failures = []
 
     for rep in range(few_shot_repeats):
-        run_seed = random_state + 100000 * rep + 1000 * n_shots + 7
+        run_seed = few_shot_seed(random_state, rep, n_shots)
         runs += 1
         try:
             exp_train = sample_few_shot(train, n_shots, run_seed)
             np.random.seed(run_seed)
-            model = build_model(method_name, cfg, run_seed, n_shots)
+            model = build_model(method_name, cfg, run_seed, len(exp_train))
             model.fit(*exp_train.Xy)
 
-            protocol = APP(
-                test,
-                repeats=protocol_repeats,
-                random_state=run_seed
-            )
-            true_prev, estim_prev = qp.evaluation.prediction(model, protocol)
+            protocol = evaluation_protocol(test, repeats=protocol_repeats, random_state=run_seed)
+            true_prev, estim_prev = qp.evaluation.prediction(model, protocol, aggr_speedup=False)
 
             for tp, ep in zip(true_prev, estim_prev):
                 mae_values.append(safe_mae(np.asarray(tp), np.asarray(ep)))
@@ -160,6 +212,60 @@ def sort_rows_by_metric(rows, metric):
     for rank, row in enumerate(rows_sorted, 1):
         row["rank"] = rank
     return rows_sorted
+
+
+def rank_configurations(rows, metric, datasets=None):
+    """
+    Optimization procedure: on each optimization dataset the configurations are ranked by their
+    average error, the ranks are averaged across the datasets, and the configuration with the best
+    mean rank is selected (ties are broken by the order of the grid). Only the configurations that
+    have been evaluated on all the datasets are considered.
+
+    rows: ranking rows of one method and one few-shot size, on the optimization datasets of one group.
+    Returns the configuration ids sorted by mean rank (the first one is the selected one), the mean
+    ranks, and the configurations.
+    """
+    scores = defaultdict(dict)
+    configs = {}
+    for row in rows:
+        if row["metric"] != metric:
+            continue
+        scores[int(row["config_id"])][row["dataset"]] = float(row[f"{metric}_mean"])
+        configs[int(row["config_id"])] = row["config"]
+    if datasets is None:
+        datasets = sorted({dataset for by_dataset in scores.values() for dataset in by_dataset})
+    eligible = [config_id for config_id in scores if all(d in scores[config_id] for d in datasets)]
+
+    rank_sum = {config_id: 0 for config_id in eligible}
+    for dataset in datasets:
+        ordered = sorted(eligible, key=lambda config_id: (scores[config_id][dataset], config_id))
+        for rank, config_id in enumerate(ordered, 1):
+            rank_sum[config_id] += rank
+    ordered = sorted(eligible, key=lambda config_id: (rank_sum[config_id], config_id))
+    mean_rank = {config_id: rank_sum[config_id] / len(datasets) for config_id in eligible}
+    return ordered, mean_rank, configs
+
+
+def selected_configurations(rows):
+    """
+    Returns {(metric, group, method, n_shots): {'config_id', 'config'}} with the configuration
+    selected by the optimization procedure for each case; group is uci_binary, uci_multiclass, or text.
+    """
+    by_case = defaultdict(list)
+    for row in rows:
+        group = dataset_group(row["dataset"])
+        by_case[(group, row["method"], int(row["n_shots"]))].append(row)
+
+    selected = {}
+    for (group, method, n_shots), case_rows in by_case.items():
+        for metric in ("mae", "mrae"):
+            ordered, _, configs = rank_configurations(case_rows, metric)
+            if ordered:
+                selected[(metric, group, method, n_shots)] = {
+                    "config_id": ordered[0],
+                    "config": configs[ordered[0]],
+                }
+    return selected
 
 
 def save_csv(path, rows):
@@ -252,106 +358,44 @@ def failure_row_key(row):
     )
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Tune FSMM, FSGMM, FSGPEM, and FSPL on hp and ctg.1 and rank tested configs by MAE and MRAE for each few-shot value."
-    )
-    parser.add_argument(
-        "--method",
-        type=str,
-        default="",
-        help="Run only one method: FSNN, FSMM, FSGMM, FSGPEM, or FSPL",
-    )
-    parser.add_argument(
-        "--dataset",
-        type=str,
-        default="",
-        help="Run only one dataset key from the tuning datasets.",
-    )
-    parser.add_argument("--n-shots", type=str, default="1,2,3,5,10,100")
-    parser.add_argument("--few-shot-repeats", type=int, default=4)
-    parser.add_argument("--protocol-repeats", type=int, default=20)
-    parser.add_argument("--random-state", type=int, default=42)
-    parser.add_argument("--sample-size", type=int, default=200)
-    parser.add_argument("--n-jobs", type=int, default=50)
-    parser.add_argument("--output-dir", type=str, default="./results/tuning_rankings")
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Force rerun and overwrite ranking outputs even when per-ranking files already exist.",
-    )
+def load_ranking_rows(rankings_dir):
+    """Reads the per-dataset ranking CSV files written by run_optimization."""
+    rows = []
+    if not os.path.isdir(rankings_dir):
+        return rows
+    for name in sorted(os.listdir(rankings_dir)):
+        if not name.endswith(".csv") or "_ranking_by_" not in name:
+            continue
+        with open(os.path.join(rankings_dir, name), "r", newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                row["rank"] = int(row["rank"])
+                row["n_shots"] = int(row["n_shots"])
+                row["config_id"] = int(row["config_id"])
+                row["mae_mean"] = float(row["mae_mean"])
+                row["mrae_mean"] = float(row["mrae_mean"])
+                row["config"] = json.loads(row["config"])
+                rows.append(row)
+    return rows
 
-    parser.add_argument("--fsmm-shrinkages", type=str, default="0.0,0.1,0.2")
-    parser.add_argument("--fsgmm-components", type=str, default="2,4,8,16,32,64,128")
 
-    parser.add_argument("--fsgpem-mean-shrinkages", type=str, default="0.0,0.1,0.2")
-    parser.add_argument("--fsgpem-var-shrinks", type=str, default="0.0,0.1,0.2")
-    parser.add_argument("--fsgpem-alphas", type=str, default="1.0,1.2")
-
-    parser.add_argument("--fspl-samplings", type=str, default="MC,CS,RS")
-    parser.add_argument("--fspl-n-pseudo-labels", type=str, default="10,20,50,100")
-    parser.add_argument("--fspl-quantifiers", type=str, default="CC,ACC,PCC,PACC,EMQ")
-
-    args = parser.parse_args()
-
-    qp.environ["SAMPLE_SIZE"] = args.sample_size
-    qp.environ["N_JOBS"] = args.n_jobs
-
+def run_optimization(datasets, methods, args):
+    """
+    Tests every configuration of every method on each dataset and few-shot size, and writes the
+    rankings of the configurations by MAE and MRAE (one CSV and one Markdown file for each dataset,
+    method, few-shot size, and measure), the summary all_rankings.json, and failed_experiments.json.
+    """
     n_shots_values = parse_int_list(args.n_shots)
-
-    fsmm_cfgs = fsmm_grid(parse_float_list(args.fsmm_shrinkages))
-    fsgmm_cfgs = fsgmm_grid(
-        parse_int_list(args.fsgmm_components),
-    )
-    fsgpem_cfgs = fsgpem_grid(
-        parse_float_list(args.fsgpem_mean_shrinkages),
-        parse_float_list(args.fsgpem_var_shrinks),
-        parse_float_list(args.fsgpem_alphas),
-    )
-    fspl_cfgs = fspl_grid(
-        [x.strip() for x in args.fspl_samplings.split(",") if x.strip()],
-        parse_int_list(args.fspl_n_pseudo_labels),
-        [x.strip() for x in args.fspl_quantifiers.split(",") if x.strip()],
-    )
-
-    datasets = get_tuning_datasets()
-    requested_dataset = args.dataset.strip() if args.dataset else ""
-    if requested_dataset:
-        if requested_dataset not in datasets:
-            raise ValueError(
-                f"Unknown dataset '{args.dataset}'. Expected one of: {', '.join(sorted(datasets.keys()))}."
-            )
-        datasets = {requested_dataset: datasets[requested_dataset]}
-        print(f"[INFO] Running only dataset: {requested_dataset}")
-
-    methods_all = {
-        "FSMM": fsmm_cfgs,
-        "FSGMM": fsgmm_cfgs,
-        "FSGPEM": fsgpem_cfgs,
-        "FSPL": fspl_cfgs,
-    }
-
-    requested_method = args.method.strip().upper() if args.method else ""
-    if requested_method:
-        if requested_method not in methods_all:
-            raise ValueError(
-                f"Unknown method '{args.method}'. Expected one of: {', '.join(methods_all.keys())}."
-            )
-        methods = {requested_method: methods_all[requested_method]}
-        print(f"[INFO] Running only method: {requested_method}")
-    else:
-        methods = methods_all
-
     all_rows = []
     all_failures = []
 
-    for dataset_key, (train, test) in datasets.items():
+    for dataset_key, (train, test) in datasets:
         print(f"\n=== Dataset: {dataset_key} | n_shots={n_shots_values} ===")
 
         for method_name, cfgs in methods.items():
             print(f"\n--- Method: {method_name} | configs={len(cfgs)} ---")
             rows_by_shot = {n_shots: [] for n_shots in n_shots_values}
             n_shots_to_run = []
+            protocol_repeats = args.protocol_repeats
 
             for n_shots in n_shots_values:
                 if args.overwrite or not ranking_outputs_exist(args.output_dir, dataset_key, method_name, n_shots):
@@ -369,7 +413,7 @@ def main():
             for config_id, cfg in enumerate(cfgs, 1):
                 print(f"Evaluating {method_name} cfg {config_id}/{len(cfgs)}: {cfg}")
                 for n_shots in n_shots_to_run:
-                    print(f'{n_shots} ',end='')
+                    print(f"{n_shots} ", end="", flush=True)
                     stats = evaluate_config(
                         method_name=method_name,
                         cfg=cfg,
@@ -377,7 +421,7 @@ def main():
                         test=test,
                         n_shots=n_shots,
                         few_shot_repeats=args.few_shot_repeats,
-                        protocol_repeats=args.protocol_repeats,
+                        protocol_repeats=protocol_repeats,
                         random_state=args.random_state,
                     )
                     failure_records = stats.pop("failures")
@@ -456,29 +500,17 @@ def main():
                 existing_rows = json.load(f)
 
             if isinstance(existing_rows, list):
-                if requested_method:
-                    kept_rows = [
-                        r
-                        for r in existing_rows
-                        if not (isinstance(r, dict) and r.get("method") == requested_method)
-                    ]
-                    summary_rows = kept_rows + all_rows
-                    print(
-                        f"[INFO] Updated existing summary by replacing method {requested_method} rows "
-                        f"({len(existing_rows)} -> {len(summary_rows)} rows)."
-                    )
-                else:
-                    new_keys = {ranking_row_key(r) for r in all_rows if isinstance(r, dict)}
-                    kept_rows = [
-                        r
-                        for r in existing_rows
-                        if not (isinstance(r, dict) and ranking_row_key(r) in new_keys)
-                    ]
-                    summary_rows = kept_rows + all_rows
-                    print(
-                        f"[INFO] Merged existing summary with current run rows "
-                        f"({len(existing_rows)} -> {len(summary_rows)} rows)."
-                    )
+                new_keys = {ranking_row_key(r) for r in all_rows if isinstance(r, dict)}
+                kept_rows = [
+                    r
+                    for r in existing_rows
+                    if not (isinstance(r, dict) and ranking_row_key(r) in new_keys)
+                ]
+                summary_rows = kept_rows + all_rows
+                print(
+                    f"[INFO] Merged existing summary with current run rows "
+                    f"({len(existing_rows)} -> {len(summary_rows)} rows)."
+                )
             else:
                 print(
                     f"[WARN] Existing summary at {summary_json} is not a list. "
@@ -502,21 +534,13 @@ def main():
                 existing_failures = json.load(f)
 
             if isinstance(existing_failures, list):
-                if requested_method:
-                    kept_failures = [
-                        r
-                        for r in existing_failures
-                        if not (isinstance(r, dict) and r.get("method") == requested_method)
-                    ]
-                    merged_failures = kept_failures + all_failures
-                else:
-                    new_keys = {failure_row_key(r) for r in all_failures if isinstance(r, dict)}
-                    kept_failures = [
-                        r
-                        for r in existing_failures
-                        if not (isinstance(r, dict) and failure_row_key(r) in new_keys)
-                    ]
-                    merged_failures = kept_failures + all_failures
+                new_keys = {failure_row_key(r) for r in all_failures if isinstance(r, dict)}
+                kept_failures = [
+                    r
+                    for r in existing_failures
+                    if not (isinstance(r, dict) and failure_row_key(r) in new_keys)
+                ]
+                merged_failures = kept_failures + all_failures
             else:
                 print(
                     f"[WARN] Existing failures at {failures_json} is not a list. "
@@ -530,6 +554,76 @@ def main():
 
     save_failure_log(failures_json, merged_failures)
     print(f"Saved failure log: {failures_json}")
+
+
+def add_common_arguments(parser, default_output_dir):
+    parser.add_argument(
+        "--method",
+        type=str,
+        default="",
+        help="Run only one method: FSMM, FSGMM, FSGPEM, or FSPL",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="",
+        help="Run only one dataset (e.g., uci_german, uci_multiclass_mhr, review_hp__tfidf).",
+    )
+    parser.add_argument("--n-shots", type=str, default="1,2,3,5,10,100")
+    parser.add_argument("--few-shot-repeats", type=int, default=10)
+    parser.add_argument(
+        "--protocol-repeats",
+        type=int,
+        default=100,
+        help="Test samples for each prevalence value (binary datasets) or in total (multiclass datasets).",
+    )
+    parser.add_argument("--random-state", type=int, default=42)
+    parser.add_argument("--sample-size", type=int, default=500)
+    parser.add_argument("--n-jobs", type=int, default=1)
+    parser.add_argument("--output-dir", type=str, default=default_output_dir)
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Force rerun and overwrite ranking outputs even when per-ranking files already exist.",
+    )
+    add_grid_arguments(parser)
+
+
+def select_methods(grids, requested_method):
+    requested_method = requested_method.strip().upper() if requested_method else ""
+    if not requested_method:
+        return grids
+    if requested_method not in grids:
+        raise ValueError(
+            f"Unknown method '{requested_method}'. Expected one of: {', '.join(grids.keys())}."
+        )
+    print(f"[INFO] Running only method: {requested_method}")
+    return {requested_method: grids[requested_method]}
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Optimization of the parameters of FSMM, FSGMM, FSGPEM, and FSPL: test all the configurations on the "
+            "optimization datasets (three binary and three multiclass UCI datasets, Review HP with TF-IDF) and rank "
+            "them by MAE and MRAE for each few-shot size. The selected configurations are then used by "
+            "few_shot_experiments.py and text_experiments.py."
+        )
+    )
+    add_common_arguments(parser, "./results/tuning_rankings")
+    args = parser.parse_args()
+
+    qp.environ["SAMPLE_SIZE"] = args.sample_size
+    qp.environ["N_JOBS"] = args.n_jobs
+
+    methods = select_methods(build_grids(args), args.method)
+    datasets = iter_datasets(optimization_dataset_loaders(), args.dataset.strip())
+    run_optimization(datasets, methods, args)
+
+    selected = selected_configurations(load_ranking_rows(args.output_dir))
+    print("\nSelected configurations:")
+    for (metric, group, method, n_shots), selection in sorted(selected.items()):
+        print(f"{group} {method} few-{n_shots} {metric.upper()}: cfg {selection['config_id']} {selection['config']}")
 
 
 if __name__ == "__main__":

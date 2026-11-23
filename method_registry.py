@@ -6,13 +6,26 @@ METHOD_ORDER = [
     'FSNN', 'FSPL', 'FSMM', 'FSGMM', 'FSGPEM'
 ]
 
-OPTIMIZATION_REFERENCE_DATASETS = {'review_hp', 'uci_ctg.1'}
+OPTIMIZED_METHODS = ['FSMM', 'FSPL', 'FSGMM', 'FSGPEM']
+
+VALIDATION_SPLIT_METHODS = {'ACC', 'PACC', 'EMQ', 'DyS', 'KDEyML'}
+
+BINARY_ONLY_METHODS = {'DyS'}
 
 
 def normalize_method_name(method_name):
     if not method_name:
         return method_name
     return re.split(r'[_-]', method_name, maxsplit=1)[0]
+
+
+def method_supports_setting(method_name, n_classes, min_class_support):
+    method = normalize_method_name(method_name)
+    if n_classes > 2 and method in BINARY_ONLY_METHODS:
+        return False
+    if min_class_support < 2 and method in VALIDATION_SPLIT_METHODS:
+        return False
+    return True
 
 
 def filter_methods_by_regex(method_names, include_pattern=None, exclude_pattern=None):

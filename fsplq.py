@@ -22,15 +22,32 @@ class FewShotPseudoLabeling(BaseQuantifier):
         The classifier to use for initial predictions and final quantification
     quantifier : quapy quantifier
         The quantification model to use (e.g., CC, ACC, PCC, etc.)
+    sampling : str
+        Pseudo-labeling strategy: 'MC' (maximum confidence), 'RS' (random
+        sampling), 'CS' (confidence sampling), or 'CT' (confidence threshold)
     n_pseudo_labels : int
-        Number of examples to automatically label per class
+        Number of examples to automatically label per class (MC, RS, CS)
+    confidence_threshold : float, optional
+        Minimum probability of the predicted class for sampling='CT'
+    max_pseudo_labels_per_class : int, optional
+        Optional maximum number of pseudo-labels per class for sampling='CT'
     """
     
-    def __init__(self, base_classifier, quantifier, sampling, n_pseudo_labels):
+    def __init__(
+        self,
+        base_classifier,
+        quantifier,
+        sampling,
+        n_pseudo_labels,
+        confidence_threshold=None,
+        max_pseudo_labels_per_class=None,
+    ):
         self.base_classifier = base_classifier
         self.quantifier = quantifier
         self.sampling = sampling
         self.n_pseudo_labels = n_pseudo_labels
+        self.confidence_threshold = confidence_threshold
+        self.max_pseudo_labels_per_class = max_pseudo_labels_per_class
         self.initial_classifier = None
         self.min_required = max(n_pseudo_labels // 100, 1)
 
@@ -75,6 +92,33 @@ class FewShotPseudoLabeling(BaseQuantifier):
         if k >= n:
             return np.arange(n, dtype=int)
         return np.argpartition(scores, -k)[-k:]
+
+    def _confidence_threshold_selection(self, probas):
+        probas = np.asarray(probas, dtype=float)
+        winners = np.argmax(probas, axis=1)
+        winning_scores = probas[np.arange(probas.shape[0]), winners]
+        exact_ties = np.sum(probas == winning_scores[:, None], axis=1) > 1
+        eligible = (~exact_ties) & (
+            winning_scores >= float(self.confidence_threshold)
+        )
+
+        selected_indices = []
+        selected_labels = []
+        cap = self.max_pseudo_labels_per_class
+        cap = None if cap is None else int(cap)
+        for class_idx, class_label in enumerate(self.classes_):
+            indices = np.flatnonzero(eligible & (winners == class_idx))
+            if cap is not None and indices.size > cap:
+                order = np.lexsort((indices, -winning_scores[indices]))
+                indices = indices[order[:cap]]
+            selected_indices.extend(indices.tolist())
+            selected_labels.extend([class_label] * int(indices.size))
+
+        if selected_indices:
+            order = np.argsort(np.asarray(selected_indices), kind='stable')
+            selected_indices = np.asarray(selected_indices, dtype=int)[order].tolist()
+            selected_labels = np.asarray(selected_labels)[order].tolist()
+        return selected_indices, selected_labels
 
     def _dedupe_pseudo_labels(self, probas, pseudo_labeled_indices, pseudo_labels):
         if len(pseudo_labeled_indices) <= 1:
@@ -142,6 +186,8 @@ class FewShotPseudoLabeling(BaseQuantifier):
         return pseudo_labeled_indices, pseudo_labels
         
     def fit(self, X, y):
+        if self.sampling == 'CT' and self.confidence_threshold is None:
+            raise ValueError("sampling='CT' requires confidence_threshold")
         self.initial_classifier = clone(self.base_classifier)
         self.initial_classifier.fit(X, y)
         
@@ -167,6 +213,9 @@ class FewShotPseudoLabeling(BaseQuantifier):
                 
                 pseudo_labeled_indices.extend(top_n_indices.tolist())
                 pseudo_labels.extend([class_label] * len(top_n_indices))
+        elif self.sampling == 'CT':
+            probas = self.initial_classifier.predict_proba(X)
+            pseudo_labeled_indices, pseudo_labels = self._confidence_threshold_selection(probas)
         elif self.sampling=='RS':
             predictions = self.initial_classifier.predict(X)
 
@@ -211,8 +260,8 @@ class FewShotPseudoLabeling(BaseQuantifier):
                 pseudo_labeled_indices,
                 pseudo_labels,
             )
-        
-        if not self._has_required_support(pseudo_labels):
+
+        if self.sampling != 'CT' and not self._has_required_support(pseudo_labels):
             if probas is None:
                 probas = self._compute_class_scores(X)
             pseudo_labeled_indices, pseudo_labels = self._ensure_min_class_support(

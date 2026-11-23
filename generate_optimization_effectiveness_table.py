@@ -2,310 +2,278 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 from collections import defaultdict
 from pathlib import Path
 
-from few_shot_experiments import dataset_main_type, tuning_dataset_main_type
+import numpy as np
+from scipy.stats import spearmanr
 
+from experiment_utils import dataset_group, iter_datasets, benchmark_dataset_loaders
+from method_registry import OPTIMIZED_METHODS
+from optimization import load_ranking_rows, rank_configurations, selected_configurations
 
 DEFAULT_ACTUAL_RANKINGS_DIR = Path("results/actual_dataset_tuning_rankings")
 DEFAULT_REFERENCE_RANKINGS_DIR = Path("results/tuning_rankings")
-DEFAULT_OUTPUT = Path("tables/latex/optimization_effectiveness.tex")
-
+DEFAULT_OUTPUT_DIR = Path("tables")
 SHOTS = [1, 2, 3, 5, 10, 100]
-METHODS = ["FSMM", "FSPL", "FSGMM", "FSGPEM"]
-METRICS = ("mrae", "mae")
+METRICS = [("mrae", "MRAE"), ("mae", "MAE")]
+GROUPS = [("uci_binary", "Binary"), ("uci_multiclass", "Multiclass")]
+DEFAULT_CONFIG_ID = 1
 
 
-def _load_rows(rankings_dir: Path):
+def improvement_rows(actual_rows, selected):
+    """
+    For each evaluation dataset, method, few-shot size, and measure: M is the error of the configuration
+    selected by the optimization procedure, M_best the error of the best configuration, M_avg the average
+    error of all the explored configurations, and I = (M - M_avg) / (M_best - M_avg).
+    M_def is the error of the default configuration.
+    """
+    errors = defaultdict(dict)
+    for row in actual_rows:
+        errors[(row["dataset"], row["method"], row["n_shots"], row["metric"])][row["config_id"]] = row[f"{row['metric']}_mean"]
+
     rows = []
-    for csv_path in sorted(rankings_dir.glob("*_ranking_by_*.csv")):
-        with csv_path.open("r", newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            for row in reader:
-                row["rank"] = int(row["rank"])
-                row["n_shots"] = int(row["n_shots"])
-                row["config_id"] = int(row["config_id"])
-                row["mae_mean"] = float(row["mae_mean"])
-                row["mrae_mean"] = float(row["mrae_mean"])
-                row["config"] = json.loads(row["config"])
-                rows.append(row)
-
-    if not rows:
-        raise ValueError(f"No ranking CSV files found in {rankings_dir}")
+    for (dataset, method, n_shots, metric), by_config in sorted(errors.items()):
+        group = dataset_group(dataset)
+        chosen = selected.get((metric, group, method, n_shots))
+        if chosen is None or chosen["config_id"] not in by_config:
+            print(f"[WARN] no selected configuration for {dataset} {method} few-{n_shots} {metric}")
+            continue
+        values = np.asarray(list(by_config.values()))
+        m = by_config[chosen["config_id"]]
+        best, avg = float(values.min()), float(values.mean())
+        default = by_config.get(DEFAULT_CONFIG_ID, np.nan)
+        rows.append({
+            "dataset": dataset,
+            "group": group,
+            "method": method,
+            "n_shots": n_shots,
+            "metric": metric,
+            "configurations": len(values),
+            "selected_config_id": chosen["config_id"],
+            "M": m,
+            "M_best": best,
+            "M_avg": avg,
+            "I": (m - avg) / (best - avg) if best != avg else np.nan,
+            "best_selected": m == best,
+            "M_def": default,
+            "default_ok": bool(m <= default or np.isclose(m, default, rtol=1e-9, atol=0)),
+        })
     return rows
 
 
-def _dataset_label(dataset: str):
-    labels = {
-        "review_kindle": "Review Kindle",
-        "review_imdb": "Review IMDb",
-        "twitter_semeval16": "Twitter SemEval16",
-        "uci_pageblocks.5": "UCI Pageblocks.5",
-        "uci_spambase": "UCI Spambase",
-        "uci_wine-q-white": "UCI Wine-q-white",
-        "review_hp": "Review HP",
-        "uci_ctg.1": "UCI CTG.1",
-    }
-    return labels.get(dataset, dataset.replace("_", " ").title())
+def signed(value):
+    """Full value in \\num{} (rounded by siunitx), with a phantom minus sign to align non-negative values."""
+    sign = "-" if round(value, 2) < 0 else r"\phantom{-}"
+    return rf"${sign}\num{{{abs(value):.6f}}}$"
 
 
-def _dataset_sort_key(dataset: str):
-    main_type = dataset_main_type(dataset)
-    return (0 if main_type == "review" else 1, _dataset_label(dataset))
+def mean_of(rows, key, **conditions):
+    values = [r[key] for r in rows if all(r[k] == v for k, v in conditions.items())]
+    return float(np.nanmean(values))
 
 
-def _build_reference_index(rows):
-    best_by_key = {}
-    available_shots = defaultdict(set)
-
-    for row in rows:
-        metric = str(row.get("metric", "mrae")).lower()
-        method = row.get("method")
-        n_shots = row.get("n_shots")
-        config = row.get("config")
-        rank = row.get("rank", float("inf"))
-        tuning_dataset = str(row.get("dataset", ""))
-        main_type = tuning_dataset_main_type(tuning_dataset)
-
-        if metric not in METRICS:
-            continue
-        if method not in METHODS:
-            continue
-        if n_shots not in SHOTS:
-            continue
-        if not isinstance(config, dict):
-            continue
-
-        key = (metric, main_type, method, int(n_shots))
-        previous = best_by_key.get(key)
-        if previous is None or rank < previous["rank"]:
-            best_by_key[key] = {"rank": rank, "config": config}
-
-        available_shots[(metric, main_type, method)].add(int(n_shots))
-
-    return {
-        "best_by_key": best_by_key,
-        "available_shots": available_shots,
-    }
-
-
-def _select_reference_config(reference_index, dataset: str, method: str, n_shots: int, metric: str):
-    main_type = dataset_main_type(dataset)
-    if main_type is None:
-        return None
-
-    shot_key = (metric, main_type, method)
-    shots = sorted(reference_index["available_shots"].get(shot_key, []))
-    if not shots:
-        return None
-
-    target = int(n_shots)
-    closest_shot = min(shots, key=lambda shot: (abs(shot - target), shot))
-    selected = reference_index["best_by_key"].get((metric, main_type, method, closest_shot))
-    if selected is None:
-        return None
-    return selected["config"]
+def improvement_table(rows, output_dir):
+    """Average improvement I across datasets (tab:opt_eff)."""
+    lines = [
+        r"\begin{table}[!t]",
+        r"\centering",
+        r"\caption{Effectiveness of the optimization procedure for MRAE and MAE on the UCI datasets (excluding those "
+        r"used for the optimization of parameters). Cells report the average of the improvement \(I\) across datasets. "
+        r"Higher is better.}",
+        r"\label{tab:opt_eff}",
+        r"\setlength{\tabcolsep}{0pt}",
+        r"\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llccccccc}",
+        r"\toprule",
+        r"Datasets & Method & $n=1$ & $2$ & $3$ & $5$ & $10$ & $100$ & Avg. \\",
+    ]
+    for metric, label in METRICS:
+        lines += [r"\midrule", rf"\multicolumn{{9}}{{c}}{{{label}}}\\"]
+        for group, glabel in GROUPS:
+            group_rows = [r for r in rows if r["metric"] == metric and r["group"] == group]
+            if not group_rows:
+                continue
+            count = len({r["dataset"] for r in group_rows})
+            lines.append(r"\midrule")
+            title = rf"\multirow{{{len(OPTIMIZED_METHODS) + 1}}}{{*}}{{{glabel} ({count})}}"
+            for i, method in enumerate(OPTIMIZED_METHODS):
+                cells = [signed(mean_of(group_rows, "I", method=method, n_shots=n)) for n in SHOTS]
+                cells.append(signed(mean_of(group_rows, "I", method=method)))
+                lines.append((title if i == 0 else "") + f" & {method} & " + " & ".join(cells) + r" \\")
+            cells = [signed(mean_of(group_rows, "I", n_shots=n)) for n in SHOTS] + [signed(mean_of(group_rows, "I"))]
+            lines.append(r" & Avg. & " + " & ".join(cells) + r" \\")
+    lines += [r"\bottomrule", r"\end{tabular*}", r"\end{table}", ""]
+    path = output_dir / "optimization_effectiveness.tex"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"wrote {path}")
 
 
-def _group_actual_rows(rows):
-    grouped = defaultdict(list)
-
-    for row in rows:
-        dataset = row.get("dataset")
-        method = row.get("method")
-        metric = str(row.get("metric", "")).lower()
-        n_shots = row.get("n_shots")
-        config = row.get("config")
-
-        if not isinstance(dataset, str):
-            continue
-        if method not in METHODS:
-            continue
-        if metric not in METRICS:
-            continue
-        if n_shots not in SHOTS:
-            continue
-        if not isinstance(config, dict):
-            continue
-
-        grouped[(dataset, method, int(n_shots), metric)].append(row)
-
-    return grouped
-
-
-def _mean(values):
-    return sum(values) / len(values)
-
-
-def _mean_or_none(values):
-    usable = [value for value in values if value is not None]
-    if not usable:
-        return None
-    return _mean(usable)
+def percentage_table(values, caption, label, path):
+    """values[(method, metric, group)] in [0, 1]; the best value of each column is in bold."""
+    columns = [(metric, group) for group, _ in GROUPS for metric in ("mae", "mrae")]
+    lines = [
+        r"\begin{table}[!t]",
+        r"\centering",
+        rf"\caption{{{caption}}}",
+        rf"\label{{{label}}}",
+        r"\begin{tabular}{lcccc}",
+        r"\toprule",
+        r" & \multicolumn{2}{c}{Binary} & \multicolumn{2}{c}{Multiclass} \\",
+        r"\cmidrule(lr){2-3}\cmidrule(lr){4-5}",
+        r"Method & MAE & MRAE & MAE & MRAE \\",
+        r"\midrule",
+    ]
+    for method in OPTIMIZED_METHODS + ["All"]:
+        if method == "All":
+            lines.append(r"\midrule")
+        cells = []
+        for metric, group in columns:
+            cell = f"{100 * values[(method, metric, group)]:.1f}"
+            best = max(f"{100 * values[(m, metric, group)]:.1f}" for m in OPTIMIZED_METHODS)
+            cell_text = cell + r"\%"
+            if method != "All" and float(cell) == float(best):
+                cell_text = rf"\textbf{{{cell_text}}}"
+            cells.append(cell_text)
+        lines.append(f"{method} & " + " & ".join(cells) + r" \\")
+    lines += [r"\bottomrule", r"\end{tabular}", r"\end{table}", ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"wrote {path}")
 
 
-def _compute_effectiveness(actual_groups, reference_index):
-    datasets = sorted({dataset for dataset, _, _, _ in actual_groups}, key=_dataset_sort_key)
-    if not datasets:
-        raise ValueError("No usable actual-dataset tuning rows found in the provided rankings file.")
-    scores = {metric: {} for metric in METRICS}
-    warnings = []
-
-    for metric in METRICS:
-        value_key = f"{metric}_mean"
-        for method in METHODS:
-            for dataset in datasets:
-                for shot in SHOTS:
-                    rows = actual_groups.get((dataset, method, shot, metric), [])
-                    if not rows:
-                        warnings.append(
-                            f"Missing actual-dataset tuning rows for dataset={dataset}, "
-                            f"method={method}, n_shots={shot}, metric={metric}"
-                        )
-                        scores[metric][(method, dataset, shot)] = None
-                        continue
-
-                    values = [float(row[value_key]) for row in rows]
-                    avg_value = _mean(values)
-                    best_value = min(values)
-
-                    reference_config = _select_reference_config(
-                        reference_index,
-                        dataset=dataset,
-                        method=method,
-                        n_shots=shot,
-                        metric=metric,
-                    )
-                    if reference_config is None:
-                        warnings.append(
-                            f"Could not resolve transferred config for dataset={dataset}, "
-                            f"method={method}, n_shots={shot}, metric={metric}"
-                        )
-                        scores[metric][(method, dataset, shot)] = None
-                        continue
-
-                    opt_row = next((row for row in rows if row.get("config") == reference_config), None)
-                    if opt_row is None:
-                        warnings.append(
-                            f"Transferred config not found among actual tuning rows for dataset={dataset}, "
-                            f"method={method}, n_shots={shot}, metric={metric}, config={reference_config}"
-                        )
-                        scores[metric][(method, dataset, shot)] = None
-                        continue
-
-                    opt_value = float(opt_row[value_key])
-                    denominator = best_value - avg_value
-                    if abs(denominator) < 1e-12:
-                        score = None
-                    else:
-                        score = (opt_value - avg_value) / denominator
-
-                    scores[metric][(method, dataset, shot)] = score
-
-    return scores, datasets, warnings
-
-
-def _format_score(value):
-    if value is None:
-        return "N/A"
-    formatted = f"{value:.2f}"
-    if value >= 0:
-        formatted = f"\\phantom{{-}}{formatted}"
-    return f"${formatted}$"
-
-def _build_metric_block(scores, datasets, metric):
-    metric_title = metric.upper()
-    lines = []
-    lines.append("\\begin{tabular}{llccccccc}")
-    lines.append("\\toprule")
-    lines.append(
-        f"\\multicolumn{{9}}{{c}}{{\\textbf{{Optimization effectiveness for {metric_title}}}}} \\\\"
+def default_table(rows, output_dir):
+    """Percentage of cases in which the selected configuration is better than, or equal to, the default one."""
+    values = {}
+    for group, _ in GROUPS:
+        for metric, _ in METRICS:
+            x = [r for r in rows if r["group"] == group and r["metric"] == metric]
+            for method in OPTIMIZED_METHODS:
+                values[(method, metric, group)] = np.mean([r["default_ok"] for r in x if r["method"] == method])
+            values[("All", metric, group)] = np.mean([r["default_ok"] for r in x])
+    percentage_table(
+        values,
+        "Percentage of cases (across all datasets and few-shot sizes) in which the configuration selected by the "
+        "optimization procedure performs better than, or equal to, the default configuration on the test UCI datasets.",
+        "tab:opt_default",
+        output_dir / "optimization_default.tex",
     )
-    lines.append("\\cmidrule(lr){1-9}")
-    lines.append(
-        "\\textbf{Method} & \\textbf{Dataset} & $n=1$ & $2$ & $3$ & $5$ & $10$ & $100$ & \\textbf{Avg.} \\\\"
+
+
+def stability_table(reference_rows, output_dir):
+    """
+    The optimization procedure is repeated removing one of the three optimization datasets at a time: percentage
+    of cases (six few-shot sizes, three removed datasets) in which the same configuration is selected.
+    """
+    by_case = defaultdict(list)
+    for row in reference_rows:
+        by_case[(dataset_group(row["dataset"]), row["method"], row["n_shots"])].append(row)
+
+    matches = defaultdict(list)
+    for (group, method, n_shots), rows in by_case.items():
+        if group == "text":
+            continue
+        datasets = sorted({r["dataset"] for r in rows})
+        for metric, _ in METRICS:
+            selected = rank_configurations(rows, metric, datasets)[0][0]
+            for removed in datasets:
+                remaining = [d for d in datasets if d != removed]
+                selected_without = rank_configurations(rows, metric, remaining)[0][0]
+                matches[(method, metric, group)].append(selected_without == selected)
+                matches[("All", metric, group)].append(selected_without == selected)
+
+    values = {key: float(np.mean(v)) for key, v in matches.items()}
+    count = len(SHOTS) * 3
+    percentage_table(
+        values,
+        f"Percentage of cases, out of {count}, in which the optimization procedure selects the same configuration "
+        "after removing one of the three optimization datasets. Higher values indicate a more stable selection.",
+        "tab:optimization_stability",
+        output_dir / "optimization_stability.tex",
     )
-    lines.append("\\midrule")
-
-    row_values = []
-    for method_idx, method in enumerate(METHODS):
-        for dataset_idx, dataset in enumerate(datasets):
-            method_col = ""
-            if dataset_idx == 0:
-                method_col = f"\\multirow{{{len(datasets)}}}{{*}}{{\\textbf{{{method}}}}}"
-
-            numeric_values = [scores[metric][(method, dataset, shot)] for shot in SHOTS]
-            row_avg = _mean_or_none(numeric_values)
-            row_values.append(numeric_values)
-            values = " & ".join(_format_score(value) for value in numeric_values + [row_avg])
-            lines.append(
-                f"{method_col} & \\textbf{{{_dataset_label(dataset)}}} & {values} \\\\"
-            )
-
-        if method_idx < len(METHODS) - 1:
-            lines.append("\\midrule")
-
-    column_averages = []
-    for shot_idx in range(len(SHOTS)):
-        column_averages.append(_mean_or_none([values[shot_idx] for values in row_values]))
-    overall_average = _mean_or_none(column_averages)
-
-    lines.append("\\midrule")
-    avg_cells = " & ".join(_format_score(value) for value in column_averages + [overall_average])
-    lines.append(f"\\multicolumn{{2}}{{l}}{{\\textbf{{Avg.}}}} & {avg_cells} \\\\")
-    lines.append("\\bottomrule")
-    lines.append("\\end{tabular}")
-    return lines
 
 
-def build_table_tex(scores, datasets):
-    lines = []
-    lines.append("\\begin{table}[ht]")
-    lines.append("\\centering")
-    lines.extend(_build_metric_block(scores, datasets, "mrae"))
-    lines.append("\\vspace{0.75em}")
-    lines.extend(_build_metric_block(scores, datasets, "mae"))
-    lines.append(
-        "\\caption{Effectiveness of the transferred optimization on the non-reference datasets. "
-        "For each dataset, method, label budget, and target metric, effectiveness is computed as "
-        "$\\left(E_{\\mathrm{opt}}-E_{\\mathrm{avg}}\\right) / "
-        "\\left(E_{\\mathrm{best}}-E_{\\mathrm{avg}}\\right)$, where $E_{\\mathrm{avg}}$ is the "
-        "average across all tested configurations on that dataset, $E_{\\mathrm{best}}$ is the "
-        "dataset-specific optimum, and $E_{\\mathrm{opt}}$ is the configuration selected by the "
-        "reference-dataset optimization procedure. Higher is better. Cells with \\texttt{--} "
-        "indicate that all tested configurations achieved the same score.}"
-    )
-    lines.append("\\label{tab:optimization-effectiveness}")
-    lines.append("\\end{table}")
-    lines.append("")
-    return "\n".join(lines)
+def print_summary(rows):
+    for metric, label in METRICS:
+        x = [r for r in rows if r["metric"] == metric]
+        print(
+            f"{label}: average I {np.nanmean([r['I'] for r in x]):.3f}; "
+            f"best configuration selected {sum(r['best_selected'] for r in x)}/{len(x)} "
+            f"({100 * np.mean([r['best_selected'] for r in x]):.1f}%); "
+            f"I>0 {sum(r['I'] > 0 for r in x)}/{len(x)} ({100 * np.mean([r['I'] > 0 for r in x]):.1f}%); "
+            f"better than or equal to the default {sum(r['default_ok'] for r in x)}/{len(x)} "
+            f"({100 * np.mean([r['default_ok'] for r in x]):.1f}%)"
+        )
+    print("Sensitivity to the parameters, (M_avg - M_best) / M_avg averaged across datasets and few-shot sizes:")
+    for method in OPTIMIZED_METHODS:
+        cells = []
+        for group, glabel in GROUPS:
+            for metric, label in METRICS:
+                x = [(r["M_avg"] - r["M_best"]) / r["M_avg"] for r in rows
+                     if r["method"] == method and r["group"] == group and r["metric"] == metric]
+                cells.append(f"{glabel} {label} {np.mean(x):.3f}")
+        print(f"  {method}: " + ", ".join(cells))
+
+
+def print_fspl_correlation(rows):
+    """Spearman correlation between the improvement I of FSPL, averaged across few-shot sizes, and
+    the size of the training set or the ratio between training examples and features."""
+    descriptors = {}
+    for dataset, (train, _) in iter_datasets(benchmark_dataset_loaders()):
+        descriptors[dataset] = (len(train), len(train) / train.X.shape[1])
+    print("FSPL: Spearman correlation between I (average across few-shot sizes) and the training set size, "
+          "or the ratio between the number of training examples and the number of features:")
+    for group, glabel in GROUPS:
+        for metric, label in METRICS:
+            by_dataset = defaultdict(list)
+            for r in rows:
+                if r["method"] == "FSPL" and r["group"] == group and r["metric"] == metric:
+                    by_dataset[r["dataset"]].append(r["I"])
+            datasets = sorted(by_dataset)
+            improvement = [np.nanmean(by_dataset[d]) for d in datasets]
+            rho_size = spearmanr(improvement, [descriptors[d][0] for d in datasets])[0]
+            rho_ratio = spearmanr(improvement, [descriptors[d][1] for d in datasets])[0]
+            print(f"  {glabel} {label}: training size rho={rho_size:.3f}, examples/features rho={rho_ratio:.3f}")
+
+
+def save_csv(rows, path):
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"wrote {path}")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate a LaTeX table for optimization effectiveness from ranking CSV files."
+        description=(
+            "Validate the optimization procedure: improvement I of the selected configurations with respect to the "
+            "best and the average of all the configurations on the UCI evaluation datasets, comparison with the default "
+            "configurations, stability of the selection, and sensitivity of the methods to their parameters."
+        )
     )
     parser.add_argument("--actual-rankings-dir", type=Path, default=DEFAULT_ACTUAL_RANKINGS_DIR)
     parser.add_argument("--reference-rankings-dir", type=Path, default=DEFAULT_REFERENCE_RANKINGS_DIR)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--fspl-correlation",
+        action="store_true",
+        help="Also compute the correlation between the improvement of FSPL and the properties of the datasets (loads all the datasets).",
+    )
     args = parser.parse_args()
 
-    actual_rows = _load_rows(args.actual_rankings_dir)
-    reference_rows = _load_rows(args.reference_rankings_dir)
+    reference_rows = load_ranking_rows(args.reference_rankings_dir)
+    actual_rows = load_ranking_rows(args.actual_rankings_dir)
+    if not reference_rows or not actual_rows:
+        raise ValueError("Ranking files not found: run optimization.py and optimization_actual_datasets.py first.")
 
-    actual_groups = _group_actual_rows(actual_rows)
-    reference_index = _build_reference_index(reference_rows)
-    scores, datasets, warnings = _compute_effectiveness(actual_groups, reference_index)
-    table_tex = build_table_tex(scores, datasets)
-
-    for warning in warnings:
-        print(f"[WARN] {warning}")
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(table_tex, encoding="utf-8")
-    print(f"Wrote {args.output}")
+    rows = improvement_rows(actual_rows, selected_configurations(reference_rows))
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    save_csv(rows, args.output_dir / "optimization_improvement.csv")
+    improvement_table(rows, args.output_dir)
+    default_table(rows, args.output_dir)
+    stability_table(reference_rows, args.output_dir)
+    print_summary(rows)
+    if args.fspl_correlation:
+        print_fspl_correlation(rows)
 
 
 if __name__ == "__main__":

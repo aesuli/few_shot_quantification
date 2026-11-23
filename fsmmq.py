@@ -17,7 +17,7 @@ def simplex_project(v):
 
 class IdentityFeatureMap:
     def fit(self, X): return self
-    def transform(self, X): return X  # identity
+    def transform(self, X): return X
 
 
 class FewShotMomentMatching(BaseQuantifier):

@@ -4,11 +4,18 @@ import os
 from collections import defaultdict
 
 import numpy as np
+import quapy.error as errors
 
 from method_registry import normalize_method_name
 
 
 METRIC_OPTIMIZED_METHODS = {'FSPL', 'FSMM', 'FSGMM', 'FSGPEM'}
+METRICS = ('mae', 'mrae')
+N_SHOTS_NAMES = ['few-1', 'few-2', 'few-3', 'few-5', 'few-10', 'few-100', 'full']
+
+SAMPLE_SIZE = 500
+
+NON_DATASET_DIRECTORIES = {'tuning_rankings', 'actual_dataset_tuning_rankings'}
 
 
 def discover_subdirectories(base_dir):
@@ -22,7 +29,7 @@ def discover_subdirectories(base_dir):
 
 
 def discover_result_datasets(results_dir='./results'):
-    return [name for name in discover_subdirectories(results_dir) if name != 'tuning_rankings']
+    return [name for name in discover_subdirectories(results_dir) if name not in NON_DATASET_DIRECTORIES]
 
 
 def sort_n_shots_values(n_shots_list):
@@ -49,86 +56,91 @@ def sort_n_shots_names(n_shots_names):
     return sorted(n_shots_names, key=sort_key)
 
 
-def latex_budget_label(n_shots_name, is_first=False):
-    if n_shots_name == 'full':
-        return 'full'
-    if str(n_shots_name).startswith('few-'):
-        parts = str(n_shots_name).split('-')
-        if len(parts) >= 2:
-            value = parts[1]
-            return f'$n=${value}' if is_first else value
-    return n_shots_name
+def compute_errors(true_prev, estim_prev):
+    """Average AE and RAE across the test samples."""
+    true_prev = np.asarray(true_prev, dtype=float)
+    estim_prev = np.asarray(estim_prev, dtype=float)
+    return {
+        'mae': float(errors.mae(true_prev, estim_prev)),
+        'mrae': float(errors.mrae(true_prev, estim_prev, eps=1. / (2 * SAMPLE_SIZE))),
+    }
 
 
-def _normalized_optimization_metric(value):
-    return str(value or 'mrae').strip().lower()
-
-
-def _optimization_priority(recorded_metric, target_metric):
-    recorded = _normalized_optimization_metric(recorded_metric)
-    target = _normalized_optimization_metric(target_metric)
-
-    if recorded == target:
-        return 0
-    if recorded == 'mrae':
-        return 1
-    return 2
-
-
-def load_results_for_dataset(dataset_name, results_dir='./results', group_by_n_shots=False, optimization_metric='mrae'):
-    dataset_dir = os.path.join(results_dir, dataset_name)
-    result_files = sorted(glob.glob(os.path.join(dataset_dir, 'result_*.json')))
-    untuned_rows = []
-    tuned_candidates = {}
-
-    for result_file in result_files:
-        try:
-            with open(result_file, 'r', encoding='utf-8') as f:
-                result = json.load(f)
-
-            raw_method_name = result.get('method_name', '')
-            method_name = normalize_method_name(raw_method_name)
-            optimization_tag = result.get('optimization_metric')
-
-            row = {
+def load_run_rows(results_dir='./results'):
+    """
+    One row for each result file (dataset, few-shot size, method, few-shot sample, and optimization
+    measure), with the MAE and MRAE averaged across the test samples, the training time, and the
+    prediction time for a single test sample.
+    """
+    rows = []
+    for dataset_name in discover_result_datasets(results_dir):
+        for result_file in sorted(glob.glob(os.path.join(results_dir, dataset_name, 'result_*.json'))):
+            try:
+                with open(result_file, 'r', encoding='utf-8') as f:
+                    result = json.load(f)
+            except Exception as exc:
+                print(f"Error loading {result_file}: {exc}")
+                continue
+            n_test_samples = len(result['true_prev'])
+            rows.append({
                 'dataset': result.get('dataset', dataset_name),
                 'n_shots_name': result['n_shots_name'],
-                'n_shots': result['n_shots'],
-                'method_name': method_name,
-                'sample': result['sample'],
-                'optimization_metric': optimization_tag,
-                'true_prev': np.array(result['true_prev']),
-                'estim_prev': np.array(result['estim_prev']),
-                'tr_prev': np.array(result['tr_prev']) if result.get('tr_prev') is not None else None,
+                'method': normalize_method_name(result['method_name']),
+                'method_name': result['method_name'],
+                'sample': int(result['sample']),
+                'optimization_metric': result.get('optimization_metric'),
+                'test_samples': n_test_samples,
                 'train_time': result.get('train_time'),
-                'predict_time': result.get('predict_time'),
-                'elapsed_time': result.get('elapsed_time'),
-            }
+                'predict_time': result['predict_time'] / n_test_samples if result.get('predict_time') is not None else None,
+                **compute_errors(result['true_prev'], result['estim_prev']),
+            })
+    return rows
 
-            if method_name in METRIC_OPTIMIZED_METHODS:
-                selection_key = (
-                    row['dataset'],
-                    row['n_shots_name'],
-                    row['n_shots'],
-                    int(row['sample']),
-                    method_name,
-                )
-                priority = _optimization_priority(optimization_tag, optimization_metric)
-                previous = tuned_candidates.get(selection_key)
-                if previous is None or priority < previous['priority']:
-                    tuned_candidates[selection_key] = {'priority': priority, 'row': row}
-            else:
-                untuned_rows.append(row)
-        except Exception as exc:
-            print(f"Error loading {result_file}: {exc}")
 
-    rows = untuned_rows + [entry['row'] for entry in tuned_candidates.values()]
+def select_rows_for_metric(run_rows, metric):
+    """
+    The methods optimized for each evaluation measure (FSPL, FSMM, FSGMM, FSGPEM) are evaluated on
+    MAE with the configuration selected for MAE, and on MRAE with the one selected for MRAE.
+    """
+    untuned_rows = []
+    tuned_candidates = {}
+    for row in run_rows:
+        if row['method'] not in METRIC_OPTIMIZED_METHODS:
+            untuned_rows.append(row)
+            continue
+        priority = 0 if (row['optimization_metric'] or 'mrae') == metric else 1
+        key = (row['dataset'], row['n_shots_name'], row['sample'], row['method'])
+        previous = tuned_candidates.get(key)
+        if previous is None or priority < previous[0]:
+            tuned_candidates[key] = (priority, row)
+    return untuned_rows + [row for _, row in tuned_candidates.values()]
 
-    if group_by_n_shots:
-        results = defaultdict(list)
-        for row in rows:
-            results[row['n_shots_name']].append(row)
-        return results
 
-    results = list(rows)
-    return results
+def dataset_scores(run_rows):
+    """
+    scores[metric][(dataset, n_shots_name, method)] = {'mean', 'std', 'samples'}: average and
+    standard deviation of the error across the few-shot samples (the full setup has one sample).
+    """
+    scores = {}
+    for metric in METRICS:
+        values = defaultdict(list)
+        for row in select_rows_for_metric(run_rows, metric):
+            values[(row['dataset'], row['n_shots_name'], row['method'])].append(row[metric])
+        scores[metric] = {
+            key: {'mean': float(np.mean(v)), 'std': float(np.std(v)), 'samples': len(v)}
+            for key, v in values.items()
+        }
+    return scores
+
+
+def dataset_times(run_rows):
+    """
+    times[(dataset, n_shots_name, method)] = (training time, prediction time for a single test sample),
+    averaged across the result files (few-shot samples, and both configurations of optimized methods).
+    """
+    values = defaultdict(list)
+    for row in run_rows:
+        if row['train_time'] is None or row['predict_time'] is None:
+            continue
+        values[(row['dataset'], row['n_shots_name'], row['method'])].append((row['train_time'], row['predict_time']))
+    return {key: tuple(np.mean(v, axis=0)) for key, v in values.items()}

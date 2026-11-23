@@ -23,7 +23,6 @@ class FewShotGaussianMixtureModel(BaseQuantifier):
         self.Xs = Xs
         self.ys = ys
 
-        # Fit feature map if provided
         if self.feature_map is not None:
             self.feature_map.fit(Xs)
             self.Zs = self._to_dense(self.feature_map.transform(Xs))
@@ -34,7 +33,6 @@ class FewShotGaussianMixtureModel(BaseQuantifier):
     
     def predict(self, X):
         X = self._to_dense(X)
-        # Feature transform
         if self.feature_map is not None:
             Z = self._to_dense(self.feature_map.transform(X))
         else:
@@ -57,19 +55,33 @@ class FewShotGaussianMixtureModel(BaseQuantifier):
         K = self.n_components
         C = len(self.classes_)
 
-        W = np.zeros((K, C)) 
-
-        eps = 1e-9
-        for ci, c in enumerate(self.classes_):
-            mask = (self.ys == c)
-            R_c = R_fs[mask] 
-            num = R_c.sum(axis=0) 
-            den = R_fs.sum(axis=0) + eps 
-            W[:, ci] = (num + eps) / (den + C * eps)
+        W = self._component_class_weights(R_fs, self.ys, self.classes_)
 
         prevalences = gmm.weights_ @ W   # shape [C]
+        prevalences = np.maximum(prevalences, 0.0)
+        total = float(prevalences.sum())
+        if not np.isfinite(total) or total <= 0.0:
+            return np.full(C, 1.0 / C)
+        return prevalences / total
 
-        return prevalences
+    @staticmethod
+    def _component_class_weights(responsibilities, labels, classes, eps=1e-9):
+        """Map mixture components to a valid class simplex.
+
+        A component can receive zero responsibility from every labeled example.
+        In that case additive smoothing assigns it uniformly across classes.
+        """
+        responsibilities = np.asarray(responsibilities, dtype=float)
+        labels = np.asarray(labels)
+        classes = np.asarray(classes)
+        denominator = responsibilities.sum(axis=0)
+        weights = np.zeros((responsibilities.shape[1], len(classes)))
+        for class_index, class_label in enumerate(classes):
+            numerator = responsibilities[labels == class_label].sum(axis=0)
+            weights[:, class_index] = (
+                (numerator + eps) / (denominator + len(classes) * eps)
+            )
+        return weights
 
 
     @staticmethod

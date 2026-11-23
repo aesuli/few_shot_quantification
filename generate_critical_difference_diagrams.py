@@ -1,127 +1,29 @@
 import argparse
 import math
 import os
-from collections import defaultdict
-import quapy as qp
 
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
-import quapy.error as errors
 from scipy.stats import friedmanchisquare, rankdata, studentized_range
 
-from method_registry import (
-    METHOD_ORDER,
-    OPTIMIZATION_REFERENCE_DATASETS,
-    filter_methods_by_regex,
-    method_sort_key,
-)
-from results_io import discover_result_datasets, load_results_for_dataset
+from experiment_utils import dataset_group
+from method_registry import METHOD_ORDER, method_supports_setting
+from results_io import dataset_scores, load_run_rows
 
 
-def compute_run_metrics(true_prev, estim_prev):
-    true_prev = np.asarray(true_prev, dtype=float)
-    estim_prev = np.asarray(estim_prev, dtype=float)
-    return {
-        'mae': float(errors.mae(true_prev, estim_prev)),
-        'mrae': float(errors.mrae(true_prev, estim_prev)),
-    }
-
-
-def collect_task_scores(
-    results_dir,
-    include_opt_refs=False,
-    include_pattern=None,
-    exclude_pattern=None,
-    exclude_n_shots=None,
-    optimization_metric='mrae',
-):
-    if exclude_n_shots is None:
-        exclude_n_shots = set()
-
-    per_metric = {
-        'mae': defaultdict(lambda: defaultdict(list)),
-        'mrae': defaultdict(lambda: defaultdict(list)),
-    }
-
-    if not os.path.exists(results_dir):
-        return {'mae': {}, 'mrae': {}}
-
-    datasets = discover_result_datasets(results_dir)
-
-    for dataset_name in sorted(datasets):
-        if (not include_opt_refs) and dataset_name in OPTIMIZATION_REFERENCE_DATASETS:
-            continue
-
-        for result in load_results_for_dataset(
-            dataset_name,
-            results_dir=results_dir,
-            optimization_metric=optimization_metric,
-        ):
-            method = result.get('method_name', '')
-            if not method or method not in METHOD_ORDER:
-                continue
-
-            method_filtered = filter_methods_by_regex([method], include_pattern, exclude_pattern)
-            if not method_filtered:
-                continue
-
-            n_shots_name = str(result.get('n_shots_name'))
-            if n_shots_name in exclude_n_shots:
-                continue
-
-            sample = result.get('sample')
-            true_prev = result.get('true_prev')
-            estim_prev = result.get('estim_prev')
-
-            if sample is None or true_prev is None or estim_prev is None:
-                continue
-
-            try:
-                sample = int(sample)
-            except Exception:
-                continue
-
-            task_key = (dataset_name, n_shots_name, sample)
-            run_metrics = compute_run_metrics(true_prev, estim_prev)
-
-            per_metric['mae'][method][task_key].append(run_metrics['mae'])
-            per_metric['mrae'][method][task_key].append(run_metrics['mrae'])
-
-    task_scores = {'mae': {}, 'mrae': {}}
-    for metric in ('mae', 'mrae'):
-        for method, scores_by_task in per_metric[metric].items():
-            task_scores[metric][method] = {}
-            for task_key, values in scores_by_task.items():
-                valid = [v for v in values if not np.isnan(v)]
-                if valid:
-                    task_scores[metric][method][task_key] = float(np.mean(valid))
-
-    return task_scores
-
-
-def build_block_matrix(task_scores_for_metric, methods, min_tasks=10):
-    methods_used = [m for m in methods if m in task_scores_for_metric]
-    if len(methods_used) < 2:
-        return [], [], np.empty((0, 0), dtype=float)
-
-    task_sets = [set(task_scores_for_metric[m].keys()) for m in methods_used]
-    common_tasks = sorted(set.intersection(*task_sets)) if task_sets else []
-
-    if len(common_tasks) < min_tasks:
-        return methods_used, common_tasks, np.empty((0, len(methods_used)), dtype=float)
-
-    matrix = np.array(
-        [[task_scores_for_metric[m][task_key] for m in methods_used] for task_key in common_tasks],
-        dtype=float,
-    )
-
-    return methods_used, common_tasks, matrix
-
-
-def compute_ranks(matrix):
-    rank_matrix = np.array([rankdata(row, method='average') for row in matrix], dtype=float)
-    avg_ranks = np.mean(rank_matrix, axis=0)
-    return rank_matrix, avg_ranks
+# Each dataset contributes a single observation: for each dataset and method, the errors are averaged
+# across the test samples, the ten few-shot samples, and the few-shot sizes of the panel. The one-shot
+# setup is analyzed separately, because only seven methods can be used when n=1.
+PANELS = {
+    'few_shot': ['few-2', 'few-3', 'few-5', 'few-10'],
+    'one_shot': ['few-1'],
+}
+PANEL_LABELS = {'few_shot': r'2,3,5,10', 'one_shot': '1'}
+GROUPS = [('uci_binary', 'Binary'), ('uci_multiclass', 'Multiclass')]
+MEASURES = [('mae', 'MAE'), ('mrae', 'MRAE')]
+FONT_SIZE = 7
 
 
 def critical_difference(k_methods, n_tasks, alpha=0.05):
@@ -153,7 +55,6 @@ def non_significant_intervals(sorted_ranks, cd):
         if max_j > i:
             intervals.append((i, max_j))
 
-    # Keep only maximal intervals.
     maximal = []
     for interval in intervals:
         contained = False
@@ -169,224 +70,203 @@ def non_significant_intervals(sorted_ranks, cd):
     return maximal
 
 
-def draw_cd_diagram(
-    avg_ranks,
-    methods,
-    cd,
-    metric_name,
-    n_tasks,
-    friedman_p,
-    alpha,
-    output_path,
-):
+def build_matrix(scores, group, panel):
+    """Rows are datasets, columns are the methods that can be used in the panel."""
+    n_shots_names = PANELS[panel]
+    n_classes = 2 if group == 'uci_binary' else 3
+    min_class_support = 1 if panel == 'one_shot' else 2
+    methods = [m for m in METHOD_ORDER if method_supports_setting(m, n_classes, min_class_support)]
+    datasets = sorted({d for (d, _, _) in scores if dataset_group(d) == group})
+    matrix = []
+    for dataset in datasets:
+        values = [[scores.get((dataset, n, m), {}).get('mean') for n in n_shots_names] for m in methods]
+        if any(v is None for row in values for v in row):
+            raise ValueError(f'{dataset}: missing results for the {panel} panel')
+        matrix.append([float(np.mean(row)) for row in values])
+    return datasets, methods, np.asarray(matrix, dtype=float)
+
+
+def friedman_nemenyi(matrix, alpha):
+    statistic, p_value = friedmanchisquare(*[matrix[:, i] for i in range(matrix.shape[1])])
+    ranks = np.asarray([rankdata(row, method='average') for row in matrix])
+    average_ranks = ranks.mean(axis=0)
+    cd = critical_difference(matrix.shape[1], matrix.shape[0], alpha=alpha)
+    pairs = 0
+    if p_value <= alpha:
+        k = len(average_ranks)
+        pairs = sum(abs(average_ranks[i] - average_ranks[j]) > cd for i in range(k) for j in range(i + 1, k))
+    return {
+        'statistic': float(statistic),
+        'p_value': float(p_value),
+        'ranks': ranks,
+        'average_ranks': average_ranks,
+        'cd': cd,
+        'pairs': int(pairs),
+    }
+
+
+def draw(ax, methods, avg_ranks, cd, title):
     pairs = sorted(zip(methods, avg_ranks), key=lambda x: x[1])
-
     k = len(pairs)
-    x_min = 1.0
-    x_max = float(k)
+    x_min, x_max = 1.0, float(k)
 
-    fig, ax = plt.subplots(figsize=(12, 5))
-
-    # Main rank axis
-    axis_y = 1.0
-    ax.hlines(axis_y, x_min, x_max, color='black', linewidth=1.5)
+    ax.hlines(0, x_min, x_max, color='black', lw=1.0)
     for r in range(1, k + 1):
-        ax.vlines(float(r), axis_y - 0.05, axis_y + 0.05, color='black', linewidth=1.0)
-        ax.text(float(r), axis_y - 0.13, str(r), ha='center', va='top', fontsize=10)
+        ax.vlines(r, -0.04, 0.04, color='black', lw=0.7)
+        ax.text(r, -0.07, str(r), ha='center', va='top', fontsize=FONT_SIZE)
 
-    # CD bar
-    cd_y = axis_y + 0.20
-    cd_x0 = x_min + 0.5
-    cd_x1 = min(x_max, cd_x0 + cd)
-    ax.hlines(cd_y, cd_x0, cd_x1, color='black', linewidth=2.0)
-    ax.vlines([cd_x0, cd_x1], cd_y - 0.04, cd_y + 0.04, color='black', linewidth=1.3)
-    ax.text((cd_x0 + cd_x1) / 2.0, cd_y + 0.05, f'CD = {cd:.3f}', ha='center', va='bottom', fontsize=10)
+    cd_y = -0.32
+    ax.hlines(cd_y, x_min, x_min + cd, color='black', lw=1.3)
+    ax.vlines([x_min, x_min + cd], cd_y - 0.03, cd_y + 0.03, color='black', lw=0.9)
+    ax.text(x_min + cd + 0.15, cd_y, f'CD = {cd:.2f}', ha='left', va='center', fontsize=FONT_SIZE)
 
-    # Method labels and connectors
-    left_count = (k + 1) // 2
-    right_count = k - left_count
-
-    left = pairs[:left_count]
-    right = pairs[left_count:]
-
-    left_y_start = axis_y + 0.40
-    right_y_start = axis_y + 0.40
-    row_step = 0.08
-
-    left_x_text = x_min - 0.55
-    right_x_text = x_max + 0.55
-
+    left = pairs[:(k + 1) // 2]
+    right = pairs[(k + 1) // 2:]
+    step, y_start = 0.12, 0.30
+    pad = 0.06 * (k - 1)
     for i, (method, rank) in enumerate(left):
-        y = left_y_start + i * row_step
-        ax.vlines(rank, axis_y, y, color='black', linewidth=0.9)
-        ax.hlines(y, left_x_text + 0.03, rank, color='black', linewidth=0.9)
-        ax.text(left_x_text, y, f'{method} ({rank:.3f})', ha='right', va='center', fontsize=10)
-
+        y = y_start + i * step
+        ax.vlines(rank, 0, y, color='black', lw=0.6)
+        ax.hlines(y, x_min - pad, rank, color='black', lw=0.6)
+        ax.text(x_min - pad * 1.1, y, f'{method} ({rank:.2f})', ha='right', va='center', fontsize=FONT_SIZE)
     for i, (method, rank) in enumerate(right):
-        y = right_y_start + (right_count - 1 - i) * row_step
-        ax.vlines(rank, axis_y, y, color='black', linewidth=0.9)
-        ax.hlines(y, rank, right_x_text - 0.03, color='black', linewidth=0.9)
-        ax.text(right_x_text, y, f'{method} ({rank:.3f})', ha='left', va='center', fontsize=10)
+        y = y_start + (len(right) - 1 - i) * step
+        ax.vlines(rank, 0, y, color='black', lw=0.6)
+        ax.hlines(y, rank, x_max + pad, color='black', lw=0.6)
+        ax.text(x_max + pad * 1.1, y, f'{method} ({rank:.2f})', ha='left', va='center', fontsize=FONT_SIZE)
 
-    # Non-significant groups
-    intervals = non_significant_intervals(pairs, cd)
-    group_y = axis_y + 0.08
-    for idx, (i0, i1) in enumerate(intervals):
-        x0 = pairs[i0][1]
-        x1 = pairs[i1][1]
-        y = group_y + idx * 0.05
-        ax.hlines(y, x0, x1, color='black', linewidth=3.0)
+    for idx, (i0, i1) in enumerate(non_significant_intervals(pairs, cd)):
+        ax.hlines(0.06 + idx * 0.035, pairs[i0][1] - 0.03, pairs[i1][1] + 0.03, color='black', lw=1.4)
 
-    title = (
-        f'Critical Difference Diagram ({metric_name.upper()}, α = {alpha:.2})\n'
-        f'Friedman test: p = {friedman_p:.3g}'
-    )
-    ax.set_title(title, fontsize=12)
-
-    y_top = max(
-        cd_y + 0.35,
-        left_y_start + max(0, left_count - 1) * row_step + 0.15,
-        right_y_start + max(0, right_count - 1) * row_step + 0.15,
-        group_y + max(0, len(intervals) - 1) * 0.08 + 0.2,
-    )
-
-    ax.set_xlim(x_min - 1.2, x_max + 1.2)
-    ax.set_ylim(axis_y - 0.25, y_top)
+    ax.set_title(title, fontsize=FONT_SIZE + 1)
+    ax.set_xlim(x_min - 0.40 * (k - 1), x_max + 0.40 * (k - 1))
+    ax.set_ylim(cd_y - 0.08, y_start + 5 * step + 0.06)
     ax.axis('off')
 
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    fig.savefig(output_path, dpi=300, bbox_inches='tight')
-    plt.close(fig)
+
+def cd_figures(results, output_dir):
+    """One figure per measure: binary (left) and multiclass (right), n in {2,3,5,10} (top) and n=1 (bottom)."""
+    for metric, _ in MEASURES:
+        fig, axes = plt.subplots(2, 2, figsize=(8.0, 3.7))
+        for row, panel in enumerate(['few_shot', 'one_shot']):
+            for col, (group, label) in enumerate(GROUPS):
+                r = results[(group, metric, panel)]
+                n_label = r'$n\in\{2,3,5,10\}$' if panel == 'few_shot' else r'$n=1$'
+                draw(axes[row, col], r['methods'], r['average_ranks'], r['cd'], f'{label}, {n_label}')
+        fig.tight_layout(h_pad=1.2, w_pad=0.5)
+        path = os.path.join(output_dir, f'cd_{metric}.pdf')
+        fig.savefig(path, bbox_inches='tight')
+        plt.close(fig)
+        print(f'wrote {path}')
 
 
-def write_ranks_csv(path, methods, avg_ranks):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    pairs = sorted(zip(methods, avg_ranks), key=lambda x: x[1])
-
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write('method,average_rank\n')
-        for method, rank in pairs:
-            f.write(f'{method},{rank:.10g}\n')
-
-
-def run_metric(task_scores_for_metric, metric, output_dir, methods, alpha, min_tasks):
-    methods_used, task_keys, matrix = build_block_matrix(task_scores_for_metric, methods, min_tasks=min_tasks)
-
-    if matrix.size == 0:
-        print(
-            f'[{metric.upper()}] Not enough complete tasks for all methods '
-            f'(common tasks={len(task_keys)}, min required={min_tasks}).'
+def rank_distribution_figure(results, output_dir):
+    """Distribution across datasets of the rank of each method, n in {2,3,5,10}."""
+    fig, axes = plt.subplots(2, 2, figsize=(11.2, 7.4), sharey=True)
+    panels = [(group, metric, f'({letter}) {glabel}, {mlabel}')
+              for letter, ((group, glabel), (metric, mlabel)) in zip('abcd', [(g, m) for g in GROUPS for m in MEASURES])]
+    for ax, (group, metric, title) in zip(axes.flat, panels):
+        r = results[(group, metric, 'few_shot')]
+        values = [r['ranks'][:, i] for i in range(len(r['methods']))]
+        boxes = ax.boxplot(
+            values,
+            tick_labels=r['methods'],
+            showfliers=False,
+            patch_artist=True,
+            medianprops={'color': '#C44E52', 'linewidth': 1.4},
+            boxprops={'facecolor': '#F3F3F3', 'edgecolor': '#333333'},
+            whiskerprops={'color': '#333333'},
+            capprops={'color': '#333333'},
         )
-        return
-
-    n_tasks, k_methods = matrix.shape
-
-    if k_methods < 3:
-        print(f'[{metric.upper()}] Need at least 3 methods for Friedman/Nemenyi (found {k_methods}).')
-        return
-
-    rank_matrix, avg_ranks = compute_ranks(matrix)
-    _ = rank_matrix  # retained for potential downstream inspection
-
-    stat, p_value = friedmanchisquare(*[matrix[:, i] for i in range(k_methods)])
-    cd = critical_difference(k_methods, n_tasks, alpha=alpha)
-
-    print(
-        f'[{metric.upper()}] methods={k_methods}, tasks={n_tasks}, '
-        f'Friedman chi2={stat:.4f}, p={p_value:.6g}, CD={cd:.4f}'
-    )
-
-    output_plot = os.path.join(output_dir, f'cd_diagram_{metric}.pdf')
-    output_ranks = os.path.join(output_dir, f'cd_ranks_{metric}.csv')
-
-    draw_cd_diagram(
-        avg_ranks=avg_ranks,
-        methods=methods_used,
-        cd=cd,
-        metric_name=metric,
-        n_tasks=n_tasks,
-        friedman_p=p_value,
-        alpha=alpha,
-        output_path=output_plot,
-    )
-    write_ranks_csv(output_ranks, methods_used, avg_ranks)
+        for box in boxes['boxes']:
+            box.set_linewidth(1.0)
+        for x, method_values in enumerate(values, start=1):
+            jitter = np.linspace(-0.13, 0.13, len(method_values))
+            ax.scatter(x + jitter, method_values, s=10, alpha=0.45, color='#2A6FAD', linewidths=0)
+        ax.set_title(title, fontsize=11)
+        ax.grid(axis='y', color='#D9D9D9', linewidth=0.6, alpha=0.75)
+        ax.tick_params(axis='x', rotation=42, labelsize=8)
+        ax.tick_params(axis='y', labelsize=8)
+        ax.set_axisbelow(True)
+        ax.set_ylim(0.5, len(METHOD_ORDER) + 0.5)
+        ax.set_yticks(range(1, len(METHOD_ORDER) + 1))
+    axes[0, 0].set_ylabel('Task rank (lower is better)', fontsize=9)
+    axes[1, 0].set_ylabel('Task rank (lower is better)', fontsize=9)
+    fig.tight_layout(h_pad=1.5, w_pad=1.0)
+    path = os.path.join(output_dir, 'few_shot_rank_distributions.pdf')
+    fig.savefig(path, bbox_inches='tight')
+    plt.close(fig)
+    print(f'wrote {path}')
 
 
-def parse_excluded_nshots(raw_value):
-    if not raw_value:
-        return set()
-    return {token.strip() for token in raw_value.split(',') if token.strip()}
+def latex_p_value(p):
+    if p >= 0.001:
+        return rf'\({p:.3f}\)'
+    mantissa, exponent = f'{p:.2e}'.split('e')
+    return rf'\({mantissa}\times10^{{{int(exponent)}}}\)'
+
+
+def summary_table(results, alpha, output_dir):
+    lines = [
+        r'\begin{table}[t]',
+        r'\centering',
+        r'\caption{Friedman tests on the average ranks of the methods. The last column reports the number of '
+        r'pairs of methods whose difference in average rank is larger than the Critical Difference '
+        rf'(\(\alpha={alpha}\)).}}',
+        r'\label{tab:statistical_summary}',
+        r'\setlength{\tabcolsep}{4pt}',
+        r'\begin{tabular}{lllrrrrrr}',
+        r'\toprule',
+        r'Datasets & Measure & \(n\) & Datasets & Methods & \(\chi^2_F\) & Friedman \(p\) & CD & Pairs \\',
+        r'\midrule',
+    ]
+    for index, panel in enumerate(['few_shot', 'one_shot']):
+        if index > 0:
+            lines.append(r'\addlinespace')
+        for group, glabel in GROUPS:
+            for metric, mlabel in MEASURES:
+                r = results[(group, metric, panel)]
+                lines.append(
+                    f"{glabel} & {mlabel} & \\({PANEL_LABELS[panel]}\\) & {r['n_datasets']} & {len(r['methods'])} & "
+                    f"{r['statistic']:.2f} & {latex_p_value(r['p_value'])} & {r['cd']:.2f} & {r['pairs']} \\\\"
+                )
+    lines += [r'\bottomrule', r'\end{tabular}', r'\end{table}', '']
+    path = os.path.join(output_dir, 'statistical_summary.tex')
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines))
+    print(f'wrote {path}')
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Generate CD diagrams for MAE and MRAE across all datasets/few-shot tasks.'
+        description='Friedman tests and Critical Difference diagrams on the UCI datasets, for MAE and MRAE, '
+                    'for n in {2,3,5,10} and for n=1, and distribution of the ranks of the methods.'
     )
     parser.add_argument('--results-dir', type=str, default='./results', help='Directory containing result subfolders.')
-    parser.add_argument('--output-dir', type=str, default='./tables/cd', help='Output directory for diagrams and rank CSVs.')
-    parser.add_argument('--alpha', type=float, default=0.01, help='Alpha for Nemenyi critical difference.')
-    parser.add_argument('--min-tasks', type=int, default=10, help='Minimum number of common tasks required.')
-    parser.add_argument('--include-opt-refs', action='store_true', help='Include optimization-reference datasets.')
-    parser.add_argument('--include', type=str, default=None, help='Regex for methods to include.')
-    parser.add_argument('--exclude', type=str, default=None, help='Regex for methods to exclude.')
-    parser.add_argument(
-        '--exclude-n-shots',
-        type=str,
-        default='few-100,full',
-        help='Comma-separated n_shots_name values excluded from aggregation (default: 100,full).',
-    )
+    parser.add_argument('--output-dir', type=str, default='./tables', help='Output directory for tables and figures.')
+    parser.add_argument('--alpha', type=float, default=0.05, help='Alpha for Nemenyi critical difference.')
     args = parser.parse_args()
 
-    qp.environ['SAMPLE_SIZE'] = 500
-
-    methods = filter_methods_by_regex(METHOD_ORDER, args.include, args.exclude)
-    methods = sorted(methods, key=method_sort_key)
-
-    if len(methods) < 3:
-        print('Need at least 3 selected methods to build a CD diagram.')
-        return
-
-    exclude_n_shots = parse_excluded_nshots(args.exclude_n_shots)
-
     os.makedirs(args.output_dir, exist_ok=True)
+    scores = dataset_scores(load_run_rows(args.results_dir))
 
-    print('Collecting task scores for MAE...')
-    task_scores_mae = collect_task_scores(
-        results_dir=args.results_dir,
-        include_opt_refs=args.include_opt_refs,
-        include_pattern=args.include,
-        exclude_pattern=args.exclude,
-        exclude_n_shots=exclude_n_shots,
-        optimization_metric='mae',
-    )
-    run_metric(
-        task_scores_for_metric=task_scores_mae['mae'],
-        metric='mae',
-        output_dir=args.output_dir,
-        methods=methods,
-        alpha=args.alpha,
-        min_tasks=args.min_tasks,
-    )
+    results = {}
+    for group, glabel in GROUPS:
+        for metric, mlabel in MEASURES:
+            for panel in PANELS:
+                datasets, methods, matrix = build_matrix(scores[metric], group, panel)
+                r = friedman_nemenyi(matrix, args.alpha)
+                r.update({'methods': methods, 'n_datasets': len(datasets)})
+                results[(group, metric, panel)] = r
+                ranks = ', '.join(f'{m} {v:.2f}' for m, v in sorted(zip(methods, r['average_ranks']), key=lambda x: x[1]))
+                print(
+                    f"{glabel} {mlabel} n={PANEL_LABELS[panel]}: datasets={len(datasets)}, methods={len(methods)}, "
+                    f"chi2={r['statistic']:.2f}, p={r['p_value']:.3g}, CD={r['cd']:.2f}, pairs={r['pairs']}\n  {ranks}"
+                )
 
-    print('Collecting task scores for MRAE...')
-    task_scores_mrae = collect_task_scores(
-        results_dir=args.results_dir,
-        include_opt_refs=args.include_opt_refs,
-        include_pattern=args.include,
-        exclude_pattern=args.exclude,
-        exclude_n_shots=exclude_n_shots,
-        optimization_metric='mrae',
-    )
-    run_metric(
-        task_scores_for_metric=task_scores_mrae['mrae'],
-        metric='mrae',
-        output_dir=args.output_dir,
-        methods=methods,
-        alpha=args.alpha,
-        min_tasks=args.min_tasks,
-    )
-
-    print('CD diagram generation complete.')
+    summary_table(results, args.alpha, args.output_dir)
+    cd_figures(results, args.output_dir)
+    rank_distribution_figure(results, args.output_dir)
 
 
 if __name__ == '__main__':

@@ -1,3 +1,6 @@
-quapy
-matplotlib
+quapy==0.2.3
+numpy
 scipy
+scikit-learn
+pandas
+matplotlib

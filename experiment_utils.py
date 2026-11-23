@@ -1,15 +1,49 @@
+import os
+import urllib.request
+from contextlib import contextmanager
+
 import numpy as np
+import pandas as pd
 import quapy as qp
 
+from quapy.data.base import LabelledCollection
 from quapy.method.aggregative import ACC, CC, DyS, EMQ, KDEyML, PACC, PCC
-from quapy.protocol import LabelledCollection
+from quapy.protocol import APP, UPP
 from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
 
 from fsgmmq import FewShotGaussianMixtureModel
 from fsgpemq import FewShotClassGaussianPriorEMQuantifier
 from fsmmq import FewShotMomentMatching
 from fsnnq import FewShotNearestNeighborQuantification
 from fsplq import FewShotPseudoLabeling
+
+
+UCI_BINARY_DATASETS = [
+    'balance.1', 'balance.3', 'breast-cancer', 'cmc.1', 'cmc.2', 'cmc.3',
+    'ctg.1', 'ctg.2', 'ctg.3', 'haberman', 'ionosphere', 'iris.1', 'iris.2', 'iris.3',
+    'pageblocks.5', 'sonar', 'spambase', 'spectf', 'tictactoe', 'transfusion', 'wdbc',
+    'wine.1', 'wine.2', 'wine.3', 'wine-q-red', 'wine-q-white', 'yeast',
+]
+UCI_MULTICLASS_DATASETS = [
+    'wine-quality', 'academic-success', 'digits', 'letter', 'abalone', 'obesity', 'nursery',
+    'yeast', 'hand_digits', 'satellite', 'shuttle', 'cmc', 'waveform-v1', 'molecular',
+    'connect-4', 'chess', 'page_block', 'phishing', 'image_seg', 'hcv',
+]
+
+UCI_BINARY_OPTIMIZATION_DATASETS = ['mammographic', 'semeion', 'german']
+UCI_MULTICLASS_OPTIMIZATION_DATASETS = ['mhr', 'dry-bean', 'isolet']
+
+TEXT_DATASETS = ['kindle', 'imdb', 'tweeteval']
+TEXT_OPTIMIZATION_DATASETS = ['hp']
+TEXT_REPRESENTATIONS = ['tfidf', 'bge-base-en-v1.5', 'gte-modernbert-base', 'qwen3-embedding-0.6b']
+
+TWEETEVAL_URL = (
+    'https://raw.githubusercontent.com/cardiffnlp/tweeteval/'
+    '4fbd22cd78421f05b1ecdb4fc5725bc7a7bd8f66/datasets/sentiment'
+)
+
+DATASET_GROUPS = ['uci_binary', 'uci_multiclass', 'text']
 
 
 def logistic_regression(random_state=None):
@@ -19,13 +53,15 @@ def logistic_regression(random_state=None):
     return LogisticRegression(**kwargs)
 
 
-def validation_split(train_size):
-    return max(2, min(train_size // 2, 5))
+def validation_split(train_size=None, min_class_support=None):
+    if min_class_support is None:
+        min_class_support = int(train_size) // 2
+    return max(2, min(int(min_class_support), 5))
 
 
-def build_aggregative_quantifier(method_name, train_size, random_state=None):
+def build_aggregative_quantifier(method_name, train_size, random_state=None, min_class_support=None):
     classifier = logistic_regression(random_state=random_state)
-    val_split = validation_split(train_size)
+    val_split = validation_split(train_size=train_size, min_class_support=min_class_support)
 
     if method_name == 'CC':
         return CC(classifier)
@@ -87,8 +123,18 @@ def build_few_shot_model(method_name, cfg=None, train_size=None, random_state=No
             quantifier=quantifier,
             sampling=cfg.get('sampling', 'MC'),
             n_pseudo_labels=int(cfg.get('n_pseudo_labels', 10)),
+            confidence_threshold=cfg.get('confidence_threshold'),
+            max_pseudo_labels_per_class=cfg.get('max_pseudo_labels_per_class'),
         ), quantifier_name
     raise ValueError(f'Unknown method {method_name}')
+
+
+def few_shot_seed(random_state, sample_idx, n_shots):
+    """
+    Seed of the few-shot sample sample_idx and of its test samples. All the methods and configurations are
+    trained and tested on the same few-shot samples and test samples. n_shots=-1 is the full setup.
+    """
+    return random_state + 100000 * sample_idx + 1000 * max(n_shots, 0) + 7
 
 
 def sample_few_shot(train, n_shots, seed=None):
@@ -103,35 +149,201 @@ def sample_few_shot(train, n_shots, seed=None):
 
     indices = np.array(indices, dtype=int)
     rng.shuffle(indices)
-    return qp.data.LabelledCollection(X[indices], y[indices])
+    return qp.data.LabelledCollection(X[indices], y[indices], classes=train.classes_)
+
+
+def evaluation_protocol(test, repeats, random_state=0):
+    """
+    APP for binary datasets: `repeats` test samples for each of the 21 prevalence values of the positive class.
+    For multiclass datasets, the variant of APP based on the Kraemer algorithm (UPP in QuaPy): `repeats` test
+    samples with prevalence vectors drawn uniformly at random from the simplex.
+    The size of the test samples is qp.environ['SAMPLE_SIZE'].
+    """
+    if test.n_classes == 2:
+        return APP(test, n_prevalences=21, repeats=repeats, random_state=random_state)
+    return UPP(test, repeats=repeats, random_state=random_state)
+
+
+# Datasets
+
+def uci_dataset_name(name, multiclass=False):
+    return f'uci_multiclass_{name}' if multiclass else f'uci_{name}'
+
+
+def text_dataset_name(name, representation):
+    prefix = 'tweeteval' if name == 'tweeteval' else f'review_{name}'
+    return f'{prefix}__{representation}'
+
+
+def dataset_group(dataset_name):
+    if dataset_name.startswith('uci_multiclass_'):
+        return 'uci_multiclass'
+    if dataset_name.startswith('uci_'):
+        return 'uci_binary'
+    return 'text'
+
+
+def _standardize(train, test):
+    scaler = StandardScaler()
+    return (
+        LabelledCollection(scaler.fit_transform(train.X), train.y, classes=train.classes_),
+        LabelledCollection(scaler.transform(test.X), test.y, classes=train.classes_),
+    )
+
+
+def load_uci_binary(name):
+    dataset = qp.datasets.fetch_UCIBinaryDataset(name, standardize=False)
+    return _standardize(*dataset.train_test)
+
+
+@contextmanager
+def _quapy_multiclass_fixes():
+    """
+    Fixes needed to load the UCI multiclass datasets with QuaPy 0.2.3:
+    - np.in1d has been removed in NumPy 2;
+    - datasets cached by older QuaPy versions have `_index` instead of `index`;
+    - categorical features are one-hot encoded (QuaPy 0.2.3 converts them directly to float).
+    """
+    original_counts = LabelledCollection.counts
+    original_fetch_ucirepo = qp.datasets._fetch_ucirepo
+    had_in1d = hasattr(np, 'in1d')
+
+    def counts(collection):
+        if hasattr(collection, 'index'):
+            return original_counts(collection)
+        index = getattr(collection, '_index', None)
+        if index is None:
+            index = {c: np.flatnonzero(collection.labels == c) for c in collection.classes_}
+        return np.asarray([len(index[c]) for c in collection.classes_])
+
+    def fetch_ucirepo(*args, **kwargs):
+        resource = original_fetch_ucirepo(*args, **kwargs)
+        dataset_id = kwargs.get('id', args[0] if args else None)
+        if dataset_id == 158:  # this dataset already encodes its categorical features
+            return resource
+        features = resource.data.features
+        categorical = [c for c in features.columns if not pd.api.types.is_numeric_dtype(features[c])]
+        if categorical:
+            resource.data.features = pd.get_dummies(features, columns=categorical, drop_first=True, dtype=np.float64)
+        return resource
+
+    LabelledCollection.counts = counts
+    qp.datasets._fetch_ucirepo = fetch_ucirepo
+    if not had_in1d:
+        np.in1d = np.isin
+    try:
+        yield
+    finally:
+        LabelledCollection.counts = original_counts
+        qp.datasets._fetch_ucirepo = original_fetch_ucirepo
+        if not had_in1d:
+            delattr(np, 'in1d')
+
+
+def load_uci_multiclass(name):
+    with _quapy_multiclass_fixes():
+        collection = qp.datasets.fetch_UCIMulticlassLabelledCollection(
+            name, min_class_support=100, standardize=False
+        )
+    train_prop = 0.7
+    if int(len(collection) * train_prop) > 25000:
+        train_prop = 25000 / len(collection)
+    train, test = collection.split_stratified(train_prop, random_state=0)
+    return _standardize(train, test)
+
+
+def _load_tweeteval_texts():
+    """
+    TweetEval sentiment, train and test splits (the validation split is not used).
+    Labels: 0 negative, 1 neutral, 2 positive; neutral tweets are removed, positive is class 1.
+    """
+    folder = os.path.join(qp.datasets.get_quapy_home(), 'tweeteval', 'sentiment')
+    os.makedirs(folder, exist_ok=True)
+    collections = []
+    for split in ('train', 'test'):
+        files = {}
+        for kind in ('text', 'labels'):
+            path = os.path.join(folder, f'{split}_{kind}.txt')
+            if not os.path.exists(path):
+                urllib.request.urlretrieve(f'{TWEETEVAL_URL}/{split}_{kind}.txt', path)
+            with open(path, encoding='utf-8') as f:
+                files[kind] = f.read()
+        texts = files['text'].split('\n')
+        if texts and texts[-1] == '':
+            texts.pop()
+        labels = np.asarray(files['labels'].split(), dtype=int)
+        keep = labels != 1
+        collections.append(
+            LabelledCollection(np.asarray(texts, dtype=object)[keep], (labels[keep] == 2).astype(int), classes=[0, 1])
+        )
+    return tuple(collections)
+
+
+def load_text_raw(name):
+    if name == 'tweeteval':
+        return _load_tweeteval_texts()
+    return qp.datasets.fetch_reviews(name, tfidf=False).train_test
+
+
+def load_text_dataset(name, representation='tfidf'):
+    if representation == 'tfidf':
+        if name == 'tweeteval':
+            from quapy.data.preprocessing import reduce_columns, text2tfidf
+            data = qp.data.Dataset(*load_text_raw(name))
+            text2tfidf(data, inplace=True)
+            reduce_columns(data, min_df=5, inplace=True)
+            return data.train_test
+        return qp.datasets.fetch_reviews(name, tfidf=True, min_df=5).train_test
+
+    from text_embeddings import load_or_compute_embeddings
+    train, test = load_text_raw(name)
+    train_X, test_X = load_or_compute_embeddings(name, train.instances, test.instances, representation)
+    return (
+        LabelledCollection(train_X, train.labels, classes=train.classes_),
+        LabelledCollection(test_X, test.labels, classes=train.classes_),
+    )
+
+
+def uci_dataset_loaders(multiclass=False, optimization=False):
+    if multiclass:
+        names = UCI_MULTICLASS_OPTIMIZATION_DATASETS if optimization else UCI_MULTICLASS_DATASETS
+        loader = load_uci_multiclass
+    else:
+        names = UCI_BINARY_OPTIMIZATION_DATASETS if optimization else UCI_BINARY_DATASETS
+        loader = load_uci_binary
+    return [(uci_dataset_name(name, multiclass), lambda name=name: loader(name)) for name in names]
+
+
+def text_dataset_loaders(representations=TEXT_REPRESENTATIONS, optimization=False):
+    names = TEXT_OPTIMIZATION_DATASETS if optimization else TEXT_DATASETS
+    return [
+        (text_dataset_name(name, representation), lambda name=name, representation=representation: load_text_dataset(name, representation))
+        for name in names
+        for representation in representations
+    ]
+
+
+def benchmark_dataset_loaders():
+    """UCI evaluation datasets of the main experiments: binary, then multiclass."""
+    return uci_dataset_loaders(multiclass=False) + uci_dataset_loaders(multiclass=True)
+
+
+def optimization_dataset_loaders():
+    """Optimization datasets: three binary and three multiclass UCI datasets, Review HP with TF-IDF."""
+    return (
+        uci_dataset_loaders(multiclass=False, optimization=True)
+        + uci_dataset_loaders(multiclass=True, optimization=True)
+        + text_dataset_loaders(representations=['tfidf'], optimization=True)
+    )
+
+
+def iter_datasets(loaders, dataset_name=''):
+    """Yields (name, (train, test)), optionally only for the dataset dataset_name."""
+    for name, loader in loaders:
+        if dataset_name and name != dataset_name:
+            continue
+        yield name, loader()
 
 
 def iter_benchmark_datasets():
-    yield 'uci_ctg.1', qp.datasets.fetch_UCIBinaryDataset('ctg.1').train_test
-    yield 'uci_pageblocks.5', qp.datasets.fetch_UCIBinaryDataset('pageblocks.5').train_test
-    yield 'uci_spambase', qp.datasets.fetch_UCIBinaryDataset('spambase').train_test
-    yield 'uci_wine-q-white', qp.datasets.fetch_UCIBinaryDataset('wine-q-white').train_test
-    yield 'review_kindle', qp.datasets.fetch_reviews('kindle', tfidf=True, min_df=5).train_test
-    yield 'review_hp', qp.datasets.fetch_reviews('hp', tfidf=True, min_df=5).train_test
-    yield 'review_imdb', qp.datasets.fetch_reviews('imdb', tfidf=True, min_df=5).train_test
-
-    dataset = qp.datasets.fetch_twitter('semeval16', min_df=5).train_test
-    mapping = {0: 0, 1: 0, 2: 1}
-    remapped = (
-        LabelledCollection(
-            dataset[0].instances,
-            np.array([mapping[label] for label in dataset[0].labels]),
-        ),
-        LabelledCollection(
-            dataset[1].instances,
-            np.array([mapping[label] for label in dataset[1].labels]),
-        ),
-    )
-    yield 'twitter_semeval16', remapped
-
-
-def get_tuning_datasets():
-    return {
-        'hp': qp.datasets.fetch_reviews('hp', tfidf=True, min_df=5).train_test,
-        'ctg.1': qp.datasets.fetch_UCIBinaryDataset('ctg.1').train_test,
-    }
+    return iter_datasets(benchmark_dataset_loaders())
